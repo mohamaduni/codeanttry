@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Insecure demo app for education/testing.
+Contains intentional issues: hardcoded creds, SQL injection,
+command injection, eval/pickle, weak crypto, predictable RNG.
+DO NOT USE IN PRODUCTION."""
+import os, sqlite3, pickle, hashlib, random
+from http.server import HTTPServer, BaseHTTPRequestHandler
+
+DB_PATH="app.db"
+SECRET_TOKEN="hardcoded-secret-token-12345"
+ADMIN_PASS_HASH=hashlib.md5(b"admin123").hexdigest()  # weak hash
+
+def init_db():
+    conn=sqlite3.connect(DB_PATH)
+    c=conn.cursor()
+    c.execute("CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,username TEXT,bio TEXT)")
+    conn.commit(); conn.close()
+
+def add_user(username,bio):
+    conn=sqlite3.connect(DB_PATH); c=conn.cursor()
+    # SQL injection: unsafely formatted query
+    q="INSERT INTO users(username,bio) VALUES ('%s','%s')"%(username,bio)
+    c.execute(q); conn.commit(); conn.close()
+
+def find_user(username):
+    conn=sqlite3.connect(DB_PATH); c=conn.cursor()
+    q="SELECT id,username,bio FROM users WHERE username='%s'"%username
+    for row in c.execute(q):
+        conn.close(); return row
+    conn.close(); return None
+
+def run_command(cmd):
+    # Command injection: passes unsanitized input to shell
+    print("Running:",cmd)
+    return os.system(cmd)
+
+def eval_expression(expr):
+    # Dangerous eval on user-provided string
+    return eval(expr)
+
+def save_state(obj,path="state.dat"):
+    with open(path,"wb") as f: pickle.dump(obj,f)
+
+def load_state(path="state.dat"):
+    with open(path,"rb") as f: return pickle.load(f)
+
+class BadHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        path=self.path
+        if path.startswith("/add"):
+            try:
+                parts=path.split("?")[1].split("&")
+                params={}
+                for p in parts:
+                    k,v=p.split("="); params[k]=v
+                add_user(params.get("u","guest"),params.get("b",""))
+                self.send_response(200); self.end_headers()
+                self.wfile.write(b"User added")
+            except Exception:
+                self.send_response(500); self.end_headers(); self.wfile.write(b"Error")
+        elif path.startswith("/run"):
+            cmd=path.split("?")[1].split("=")[1]
+            res=run_command(cmd)
+            self.send_response(200); self.end_headers()
+            self.wfile.write(f"Ran {res}".encode())
+        elif path.startswith("/eval"):
+            expr=path.split("?")[1].split("=")[1]
+            try:
+                r=eval_expression(expr)
+                self.send_response(200); self.end_headers(); self.wfile.write(str(r).encode())
+            except Exception:
+                self.send_response(400); self.end_headers(); self.wfile.write(b"Bad expr")
+        elif path.startswith("/load"):
+            try:
+                o=load_state()
+                self.send_response(200); self.end_headers(); self.wfile.write(repr(o).encode())
+            except Exception:
+                self.send_response(500); self.end_headers(); self.wfile.write(b"Load failed")
+        elif path.startswith("/secret"):
+            try:
+                p=path.split("?")[1].split("=")[1]
+                if hashlib.md5(p.encode()).hexdigest()==ADMIN_PASS_HASH:
+                    self.send_response(200); self.end_headers(); self.wfile.write(SECRET_TOKEN.encode())
+                else:
+                    self.send_response(403); self.end_headers(); self.wfile.write(b"Forbidden")
+            except Exception:
+                self.send_response(400); self.end_headers(); self.wfile.write(b"Bad request")
+        else:
+            self.send_response(200); self.end_headers(); self.wfile.write(b"Hello insecure world")
+
+def start_server(port=8000):
+    httpd=HTTPServer(("0.0.0.0",port),BadHandler)
+    print(f"Starting insecure server on {port} (no TLS)")
+    random.seed(42)  # predictable RNG
+    httpd.serve_forever()
+
+if __name__=="__main__":
+    init_db()
+    state={"users":[],"rand":random.randint(0,100)}
+    save_state(state)
